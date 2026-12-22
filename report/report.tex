@@ -1,0 +1,407 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\graphicspath{{figures/}}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\pmval}[2]{#1\,$\pm$\,#2}
+
+\title{Wine Quality Prediction with a Multi-Layer Perceptron:\\
+Regression, Custom Loss Functions, Experiment Tracking and Feature Standardization}
+\author{Robert Preda}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We predict the sensory quality of Portuguese ``Vinho Verde'' red wines from eleven physicochemical measurements with a multi-layer perceptron (MLP) that outputs a continuous quality score. The starting point is a public tutorial that frames the task as binary classification (good vs.\ bad wine) and reports a recall of 0.97 with a Random Forest. Reproducing it, we show that this figure is caused by data leakage: oversampling with SMOTE before the train/test split makes 86\% of the ``good'' test wines synthetic. With a leak-free protocol the same model reaches a recall of 0.57. For the regression task, an MLP trained with the L1 loss on standardized features reaches a test mean absolute error (MAE) of \pmval{0.491}{0.011} quality points over five seeds, slightly better than a Random Forest (0.502) and linear regression (0.515). We compare four loss functions, including a hand-written Huber loss and a custom loss that penalizes errors above one point more heavily, track all 40 training runs with MLflow, and show that z-score standardization is the single most important preprocessing step, improving MAE from about 0.52 to 0.49 and cutting the number of training epochs by more than an order of magnitude.
+\end{abstract}
+
+% =====================================================================================================
+\section{Introduction}
+
+Wine quality is certified through physicochemical laboratory tests and sensory evaluation by human experts. The laboratory tests (acidity, sugar, sulphur dioxide, alcohol, and so on) are cheap and routine, whereas sensory evaluation requires trained tasters and is slow, costly and partly subjective. Cortez et al.~\citep{cortez2009} showed that the expert quality grade can be predicted from the laboratory measurements alone, which can support producers in quality control and in pricing and marketing decisions, and help certification bodies to focus expert time where it is most needed.
+
+The problem is harder than its small size suggests. First, the target is a \emph{subjective} score: the median grade of at least three tasters, which contains human disagreement that no model can explain from chemistry alone. Second, the score is strongly \emph{imbalanced}: most wines are rated 5 or 6, while very good and very poor wines are rare. Third, the relation between the measurements and quality is non-linear and involves interactions (for example, the effect of acidity depends on alcohol and sugar). Finally, the dataset is small (1{,}599 red wines), so models easily overfit and evaluation protocols must be designed carefully.
+
+A multi-layer perceptron is a natural deep-learning candidate for this setting. MLPs are universal function approximators~\citep{hornik1989}: with enough hidden units they can represent the non-linear interactions between the features, and their output can be an unconstrained real number, which matches the continuous score requested by the project. Modern regularization (dropout~\citep{srivastava2014}, weight decay and early stopping~\citep{prechelt1998}) makes them usable on small datasets. At the same time, tree ensembles are known to be very strong on small tabular datasets~\citep{grinsztajn2022}, so the MLP is evaluated against a Random Forest~\citep{breiman2001} and against linear regression, and its results are reported over several random seeds.
+
+The project starts from a public tutorial by Rachman~\citep{rachman2023}, which reframes the task as binary classification and trains a Random Forest classifier. Our contributions are:
+\begin{enumerate}
+  \item a reproduction of the tutorial and a demonstration that its reported recall is caused by data leakage, together with a corrected, leak-free evaluation (Section~\ref{sec:article});
+  \item an MLP regressor implemented in PyTorch, evaluated against three baselines on a train/validation/test split of the de-duplicated data (Sections~\ref{sec:method} and~\ref{sec:results});
+  \item the three extensions proposed for the project: a comparison of four loss functions, two of them custom (Huber and a far-off penalty), experiment tracking of all runs with MLflow, and an analysis of the effect of z-score standardization (Section~\ref{sec:grid}).
+\end{enumerate}
+
+% =====================================================================================================
+\section{Deep Learning Methodology}
+\label{sec:method}
+
+\subsection{Task formulation}
+Each wine is described by a feature vector $\mathbf{x}\in\mathbb{R}^{11}$ and a quality grade $y\in\{3,\dots,8\}$. We treat the task as \emph{regression}: the model outputs a real number $\hat{y}=f_\theta(\mathbf{x})$, and a prediction of 6.8 for a wine rated 7 counts as almost correct. This preserves the ordering of the grades, which a binary good/bad formulation discards (it treats a wine rated 6 the same as one rated 3).
+
+\subsection{Multi-layer perceptron architecture}
+The model is a fully connected feed-forward network with two hidden layers, trained by back-propagation~\citep{rumelhart1986,goodfellow2016}:
+\begin{align}
+  \mathbf{h}_1 &= \mathrm{Dropout}\big(\mathrm{ReLU}(W_1\mathbf{x}+\mathbf{b}_1)\big), & W_1&\in\mathbb{R}^{64\times 11},\\
+  \mathbf{h}_2 &= \mathrm{Dropout}\big(\mathrm{ReLU}(W_2\mathbf{h}_1+\mathbf{b}_2)\big), & W_2&\in\mathbb{R}^{32\times 64},\\
+  \hat{y} &= \mathbf{w}_3^{\top}\mathbf{h}_2 + b_3, & \mathbf{w}_3&\in\mathbb{R}^{32}.
+\end{align}
+The rectified linear unit $\mathrm{ReLU}(z)=\max(0,z)$~\citep{nair2010} makes the network non-linear. Dropout~\citep{srivastava2014} with rate $p=0.1$ sets a random 10\% of the hidden activations to zero at every training step, which prevents the network from relying on individual units and reduces overfitting; it is switched off at prediction time. The output layer has \emph{no activation function}, so the network can produce any real-valued score. The network has $11\cdot64+64+64\cdot32+32+32+1=2{,}881$ trainable parameters.
+
+Two design choices are specific to this problem. The output bias $b_3$ is initialized to the mean quality of the training set, so that training starts from the ``predict the mean'' baseline and only has to learn deviations from it. All other weights use PyTorch's default initialization.
+
+\subsection{Optimization and regularization}
+The parameters are optimized with Adam~\citep{kingma2015} (learning rate $10^{-3}$) on mini-batches of 32 wines that are reshuffled every epoch. PyTorch's \texttt{weight\_decay} option ($10^{-4}$) adds an L2 penalty on the weights to the gradient. Training uses \emph{early stopping}~\citep{prechelt1998}: after each epoch the MAE on a separate validation set is computed; training stops after 40 epochs without an improvement of at least $10^{-4}$ (or after at most 400 epochs), and the weights of the best epoch are restored.
+
+\subsection{Loss functions (extension 1)}
+\label{sec:losses}
+Let $e=\hat{y}-y$ be the prediction error. We compare four losses, each averaged over a mini-batch:
+\begin{align}
+  \mathcal{L}_{\text{MSE}}(e) &= e^2, \qquad
+  \mathcal{L}_{\text{L1}}(e) = |e|, \\
+  \mathcal{L}_{\text{Huber},\delta}(e) &=
+     \begin{cases} \tfrac12 e^2 & |e|\le\delta,\\ \delta\big(|e|-\tfrac12\delta\big) & |e|>\delta, \end{cases}\\
+  \mathcal{L}_{\text{far-off}}(e) &= e^2 + \lambda\,\max\big(0,\,|e|-m\big)^2 .
+\end{align}
+MSE punishes large errors quadratically and is minimized by the conditional \emph{mean}; L1 grows linearly and is minimized by the conditional \emph{median}. The Huber loss~\citep{huber1964} ($\delta=1$) is quadratic for small errors and linear for large ones. The project description asks for ``a custom loss function that heavily penalizes predictions that are far off (e.g., Huber loss)''. Strictly speaking, Huber penalizes far-off predictions \emph{less} than MSE: its linear tail makes it robust to outliers and noisy labels. To cover both readings, we implemented two custom losses: the Huber loss (written by hand and verified against PyTorch's \texttt{nn.HuberLoss}), and a \emph{far-off penalty} loss that behaves like MSE for errors up to $m=1$ quality point and adds an extra quadratic term with weight $\lambda=4$ beyond it, so that the penalty grows five times faster for predictions that are more than one point off. Figure~\ref{fig:losses} plots the four functions.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.62\linewidth]{loss_functions.png}
+  \caption{Penalty assigned by each loss function to a prediction error. The shaded band marks errors within one quality point.}
+  \label{fig:losses}
+\end{figure}
+
+\subsection{Feature standardization (extension 3)}
+The input features have very different scales (Section~\ref{sec:dataset}): total sulphur dioxide reaches 289 while density varies only between 0.990 and 1.004. Every first-layer neuron computes a weighted sum of all inputs, so with raw features the large-valued features dominate the sum and the gradients, and a single learning rate is too large for some weights and too small for others~\citep{lecun1998}. Z-score standardization maps each feature to $x'=(x-\mu)/\sigma$, using the mean $\mu$ and standard deviation $\sigma$ of the \emph{training} set only, so that all features have mean 0 and standard deviation 1 and no information from the validation or test sets leaks into training. Section~\ref{sec:grid} compares training on raw and standardized features.
+
+\subsection{Oversampling with SMOTE and data leakage}
+\label{sec:smote}
+The starting tutorial balances its binary classes with SMOTE~\citep{chawla2002}, which creates a synthetic minority example at a random point on the line between a real minority example and one of its $k=5$ nearest minority neighbours. SMOTE must only be applied to training data~\citep{santos2018}: if it is applied before the train/test split, synthetic wines end up in the test set while their ``parents'' are in the training set, and the real test wines have synthetic neighbours in the training set. The test set then no longer represents unseen data, a form of data leakage~\citep{kaufman2012} that inflates every evaluation metric.
+
+\subsection{Evaluation metrics}
+The main metric is the \textbf{MAE} in quality points. We also report the root mean squared error (RMSE), which weights large errors more, and the coefficient of determination $R^2$ (0 means no better than always predicting the mean). To make the results easier to interpret, we round predictions to the nearest grade in $[3,8]$ and report the share of \textbf{exact} predictions and of predictions \textbf{within 1} grade, the \textbf{far-off rate} (share of continuous predictions more than one point from the true grade, the target of the far-off loss), and, by treating a predicted score $\geq 6.5$ as ``good'', the \textbf{good-wine recall and precision}, which connect the regression results to the binary task of the tutorial.
+
+% =====================================================================================================
+\section{Software Design and Implementation}
+\label{sec:software}
+
+\subsection{Starting code base}
+The initial code is the tutorial by Rachman~\citep{rachman2023} and its repository (\texttt{Code/WinePredict.py}). It loads \texttt{winequality-red.csv}, renames the columns, plots the quality distribution and a correlation heatmap, binarizes quality ($\geq7$ = good), selects five features, balances the classes with SMOTE, splits the data 80/20, standardizes it and trains a \texttt{RandomForestClassifier} with 100 trees, scored by recall. It also contains a hyperparameter search and a model-deployment part (FastAPI, Streamlit, Docker), which were not used.
+
+\subsection{Architecture of the experimental software}
+The experiment is a single Jupyter notebook, \texttt{wine\_quality\_mlp.ipynb}, organized in ten sections that run top to bottom: setup (1), data loading and exploration (2), reproduction of the tutorial (3), regression setup and metrics (4), baselines (5), MLP and loss functions (6), experiment grid with MLflow tracking (7), final test evaluation (8), predictions for new wines (9), and references (10). Table~\ref{tab:functions} lists the functions and classes written for the project.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Functions and classes implemented in the notebook.}
+  \label{tab:functions}
+  \begin{tabular}{>{\ttfamily}l p{0.66\linewidth}}
+    \toprule
+    \normalfont\textbf{Name} & \textbf{Purpose} \\
+    \midrule
+    binary\_row & One row of the tutorial-vs-corrected comparison: recall, precision, F1, accuracy. \\
+    regression\_metrics & All regression metrics of a prediction (MAE, RMSE, $R^2$, exact, within 1, far-off rate, good recall/precision). \\
+    mean\_std\_table & Aggregates the five seeds of each configuration into ``mean $\pm$ std'' tables. \\
+    WineMLP & The MLP (PyTorch \texttt{nn.Module}); hidden sizes and dropout are parameters. \\
+    set\_seed & Seeds Python, NumPy and PyTorch. \\
+    train\_mlp & Training loop: mini-batches, Adam, early stopping on validation MAE, best-weight restoration; returns the model and per-epoch history. \\
+    predict & Model inference without gradient tracking. \\
+    huber\_loss & Hand-written Huber loss (checked against \texttt{nn.HuberLoss}). \\
+    far\_off\_penalty\_loss & Custom loss with an extra penalty for errors above one point. \\
+    log\_run\_to\_mlflow & Logs one training run: parameters, per-epoch curves (batched) and final metrics. \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{External libraries}
+The software uses Python 3.13.7 with PyTorch 2.16.0 (CPU build)~\citep{paszke2019} for the MLP, scikit-learn 1.8.0~\citep{pedregosa2011} for data splitting, scaling, baselines and metrics, imbalanced-learn 0.14.2~\citep{lemaitre2017} for SMOTE and its leak-free pipeline, MLflow 3.19.0~\citep{zaharia2018} for experiment tracking, pandas 2.3.3 and NumPy 2.4.1 for data handling, and Matplotlib 3.11.2 for the figures. The first notebook cell installs any missing package; PyTorch is installed from its CPU-only package index, because the default Linux build also downloads several gigabytes of GPU libraries that this experiment does not need.
+
+\subsection{Experiment tracking with MLflow (extension 2)}
+Every MLP training run is logged to MLflow with a local SQLite backend (\texttt{mlflow.db} next to the notebook), so no account or server is required. Each run records its configuration (loss, scaling, seed and all hyperparameters), its per-epoch training loss and validation MAE (\texttt{epoch\_train\_loss}, \texttt{epoch\_val\_mae}), and its final validation and test metrics, and is tagged with an identifier of the notebook execution. The per-epoch curves are sent with \texttt{log\_batch} in chunks of 1{,}000 values, which is much faster than one call per value. The runs can be browsed and compared in the MLflow web interface (\texttt{mlflow ui --backend-store-uri sqlite:///mlflow.db}), and the notebook rebuilds its result table directly from the tracking database with \texttt{mlflow.search\_runs}, which reproduced the in-memory results exactly for all 40 runs.
+
+\subsection{Modifications and original contributions}
+Relative to the starting code, the author:
+\begin{itemize}
+  \item reproduced the tutorial with a fixed SMOTE seed (the original is not seeded), counted the synthetic wines in its test set, and added a corrected evaluation (duplicates removed, stratified split first, SMOTE only on training folds through an \texttt{imblearn} pipeline) with precision, F1 and accuracy next to recall;
+  \item added two exploration checks missing from the tutorial: duplicate rows and feature ranges;
+  \item reformulated the task as regression with a stratified train/validation/test split of the de-duplicated data and a training-only scaler;
+  \item implemented the MLP and its explicit training loop with early stopping in PyTorch, and three baselines;
+  \item implemented the two custom losses, the MLflow tracking, and the experiment grid over losses, feature scaling and five random seeds, with all results reported as mean $\pm$ standard deviation;
+  \item made the experiment fully reproducible: all seeds are fixed and PyTorch uses one CPU thread, so repeated runs produce identical numbers.
+\end{itemize}
+
+\subsection{Reproducing the results}
+The notebook and the dataset are available at \url{https://github.com/Preda-Robert/Wine}. To reproduce the results: (1) clone the repository; (2) open \texttt{wine\_quality\_mlp.ipynb} in Jupyter or VS Code with Python 3.13; (3) run all cells in order. The first cell installs missing packages, the dataset is read from \texttt{data/winequality-red.csv}, and a complete run takes about four minutes on a laptop CPU (the 40-run grid took 192 seconds).
+
+% =====================================================================================================
+\section{Dataset}
+\label{sec:dataset}
+
+We use the Red Wine Quality dataset~\citep{cortez2009}, distributed on Kaggle~\citep{kaggle_red_wine} and in the UCI Machine Learning Repository~\citep{uci_wine_quality}. It contains 1{,}599 red ``Vinho Verde'' wines from northern Portugal, each with eleven physicochemical measurements (fixed acidity, volatile acidity, citric acid, residual sugar, chlorides, free and total sulphur dioxide, density, pH, sulphates and alcohol) and a quality grade between 0 and 10, the median of at least three expert evaluations. The file has no missing values; the columns were renamed with underscores, as in the tutorial.
+
+Two properties of the data shape the whole experiment. First, the grades are \textbf{strongly imbalanced} (Table~\ref{tab:quality}, Figure~\ref{fig:quality}): grades 5 and 6 account for 82\% of the wines, only 28 wines are rated 3 or 8, and no wine is rated below 3 or above 8. Second, \textbf{240 rows (15\%) are exact duplicates} of other rows (same measurements and same grade), leaving 1{,}359 unique wines. If a wine and its copy fall on different sides of a train/test split, the model is tested on a wine it has already seen. Duplicates are therefore removed before every split, except when reproducing the tutorial as published.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Number of wines per quality grade (full dataset, 1{,}599 wines).}
+  \label{tab:quality}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    Quality & 3 & 4 & 5 & 6 & 7 & 8 \\
+    \midrule
+    Wines   & 10 & 53 & 681 & 638 & 199 & 18 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{quality_distribution.png}
+  \caption{Left: wines per quality grade (green: ``good'' in the tutorial, grade $\geq 7$). Right: Pearson correlation of each feature with quality.}
+  \label{fig:quality}
+\end{figure}
+
+Alcohol has the strongest positive correlation with quality and volatile acidity (associated with a vinegar taste) the strongest negative one (Figure~\ref{fig:quality}). Figure~\ref{fig:heatmap} shows the full correlation matrix: several features are strongly related to each other, for example fixed acidity with citric acid, density and pH. Table~\ref{tab:ranges} lists the feature ranges, which differ by orders of magnitude and motivate the standardization study.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.8\linewidth]{correlation_heatmap.png}
+  \caption{Correlation matrix of the eleven features and the quality grade.}
+  \label{fig:heatmap}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Feature statistics (full dataset).}
+  \label{tab:ranges}
+  \begin{tabular}{lrrrr}
+    \toprule
+    Feature & Min & Max & Mean & Std \\
+    \midrule
+    fixed acidity        & 4.600 & 15.900 & 8.320 & 1.741 \\
+    volatile acidity     & 0.120 & 1.580 & 0.528 & 0.179 \\
+    citric acid          & 0.000 & 1.000 & 0.271 & 0.195 \\
+    residual sugar       & 0.900 & 15.500 & 2.539 & 1.410 \\
+    chlorides            & 0.012 & 0.611 & 0.087 & 0.047 \\
+    free sulfur dioxide  & 1.000 & 72.000 & 15.875 & 10.460 \\
+    total sulfur dioxide & 6.000 & 289.000 & 46.468 & 32.895 \\
+    density              & 0.990 & 1.004 & 0.997 & 0.002 \\
+    pH                   & 2.740 & 4.010 & 3.311 & 0.154 \\
+    sulphates            & 0.330 & 2.000 & 0.658 & 0.170 \\
+    alcohol              & 8.400 & 14.900 & 10.423 & 1.066 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+For the regression experiments, the 1{,}359 unique wines are split 60/20/20 into training, validation and test sets, stratified by quality so that the rare grades appear in every part (Table~\ref{tab:split}). The training set fits the models, the validation set is used for early stopping and for choosing between configurations, and the test set is used only once, for the final comparison.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Wines per quality grade in each part of the regression split (unique wines, stratified).}
+  \label{tab:split}
+  \begin{tabular}{lrrrrrrr}
+    \toprule
+    Set & 3 & 4 & 5 & 6 & 7 & 8 & Total \\
+    \midrule
+    Training   & 6 & 32 & 346 & 321 & 100 & 10 & 815 \\
+    Validation & 2 & 10 & 116 & 107 & 34 & 3 & 272 \\
+    Test       & 2 & 11 & 115 & 107 & 33 & 4 & 272 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% =====================================================================================================
+\section{Experiments and Results}
+\label{sec:results}
+
+All experiments use the fixed seed 1000 (the tutorial's seed) for data splitting, SMOTE and the Random Forests, and seeds 0--4 for the MLP trainings. Table~\ref{tab:hyper} lists all configuration values.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Configuration of all experiments.}
+  \label{tab:hyper}
+  \begin{tabular}{ll}
+    \toprule
+    Setting & Value \\
+    \midrule
+    MLP architecture & 11 $\to$ 64 $\to$ 32 $\to$ 1, ReLU, dropout 0.1, linear output \\
+    Output bias initialization & mean quality of the training set \\
+    Optimizer & Adam, learning rate $10^{-3}$, weight decay $10^{-4}$ \\
+    Batch size / maximum epochs & 32 / 400 \\
+    Early stopping & validation MAE, patience 40 epochs, minimum improvement $10^{-4}$ \\
+    Loss functions & MSE, L1, Huber ($\delta=1$), far-off penalty ($m=1$, $\lambda=4$) \\
+    Feature versions & z-score standardized (fit on training set) / raw \\
+    MLP seeds & 0, 1, 2, 3, 4 (one training per seed and configuration) \\
+    Regression split & 60/20/20, stratified by quality, seed 1000, duplicates removed \\
+    Random Forest regressor & 300 trees, seed 1000 \\
+    Tutorial classifier & Random Forest, 100 trees, 5 features, threshold quality $\geq 7$ \\
+    SMOTE & imbalanced-learn defaults ($k=5$), seed 1000 \\
+    Cross-validation (classifier) & 10 stratified folds (shuffled, seed 1000, in the corrected version) \\
+    PyTorch threads & 1 (fully deterministic results) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Experiment 1: reproducing the tutorial}
+\label{sec:article}
+
+Following the tutorial, quality $\geq 7$ was mapped to ``good'' (217 of 1{,}599 wines, 14\%), SMOTE balanced the two classes to 1{,}382 wines each (2{,}764 rows), and the data was then split 80/20 into 2{,}211 training and 553 test rows. The reproduction closely matches the published figures (Table~\ref{tab:article}): a cross-validated recall of 0.951 and a test recall of 0.967, against 0.964 and 0.971 in the tutorial.
+
+However, of the 274 ``good'' wines in this test set, \textbf{235 (86\%) were created by SMOTE}, from wines that are in the training set. The model is therefore tested mostly on near-copies of its training data, and the remaining real good wines also have synthetic neighbours in the training set (Section~\ref{sec:smote}). In addition, the 240 duplicate rows allow identical wines in both parts. The corrected evaluation removes the duplicates, splits the data first (stratified, 80/20) and applies SMOTE to the training data only, inside an \texttt{imblearn} pipeline so that cross-validation also oversamples only the training folds. SMOTE, the features and the model are unchanged: only the order of the steps differs.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Binary good/bad classification with the tutorial's Random Forest. The last column gives the number of test wines and, in brackets, the number of ``good'' test wines.}
+  \label{tab:article}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    Evaluation & CV recall & Recall & Precision & F1 & Accuracy & Test wines \\
+    \midrule
+    Tutorial, as published               & 0.964 & 0.971 & -- & -- & -- & 553 (n/a) \\
+    Tutorial, reproduced (SMOTE before split) & 0.951 & 0.967 & 0.898 & 0.931 & 0.929 & 553 (274) \\
+    Corrected (split first, SMOTE on train) & 0.563 & 0.568 & 0.488 & 0.525 & 0.860 & 272 (37) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+With the corrected protocol the test set contains 272 real, unseen wines, of which 37 are good, and recall drops from 0.967 to 0.568, with a precision of 0.488 (Table~\ref{tab:article}, Figure~\ref{fig:article}). The model finds a little over half of the good wines, and about half of its ``good'' predictions are correct. This drop is not caused by a weaker model but by an honest test set: the tutorial's figure measures how well the model recognizes data derived from its own training set. Accuracy is not informative here: always predicting ``bad'' would already score $235/272=0.864$. The corrected result is still clearly better than chance (a random selection of wines would have a precision close to the 14\% base rate), but far from the published 0.97.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.85\linewidth]{article_confusion_matrices.png}
+  \caption{Confusion matrices of the tutorial's Random Forest. Left: the tutorial's protocol (SMOTE before the split, 553 test rows, most ``good'' ones synthetic). Right: the corrected protocol (272 real, unseen wines).}
+  \label{fig:article}
+\end{figure}
+
+\subsection{Experiment 2: regression baselines}
+Three baselines were trained on the standardized training set: always predicting the mean training quality, linear regression, and a Random Forest regressor with 300 trees. On the validation set they reach an MAE of 0.691, 0.500 and 0.503 respectively, with $R^2$ values of 0.000, 0.347 and 0.348. Any useful model must clearly beat the mean baseline, and an MLP is only worth its complexity if it is at least competitive with the other two.
+
+\subsection{Experiment 3: loss functions and standardization (extensions 1--3)}
+\label{sec:grid}
+The MLP was trained for every combination of 4 loss functions, 2 feature versions (standardized and raw) and 5 seeds, giving 40 training runs, all logged to MLflow. The grid took 192 seconds on a CPU; a single standardized run took between 1.2 and 3.6 seconds and a raw run between 3.5 and 11.4 seconds. Configurations are compared on the validation set; the test metrics were stored but only used in Experiment~4.
+
+\paragraph{Loss functions.} Table~\ref{tab:losses} and Figure~\ref{fig:losscomp} compare the losses on standardized features. The L1 loss gives the lowest MAE (\pmval{0.482}{0.001}), clearly separated from the other three (0.494--0.495) across all five seeds. This is expected, since L1 directly optimizes the absolute error that MAE measures. MSE, Huber and the far-off penalty perform almost identically. For Huber this follows from its definition: about 90\% of the validation errors are smaller than one point (far-off rates of 0.096--0.100), and in that range the Huber loss with $\delta=1$ equals $\tfrac12$MSE, which Adam treats essentially like MSE. The two runs even stop at the same epochs for most seeds. The far-off penalty has the lowest mean far-off rate (\pmval{0.096}{0.006} vs.\ \pmval{0.097}{0.005} for MSE), but the difference is far smaller than the spread between seeds, so it has no measurable effect. The largest errors come from the rare wines rated 3, 4 or 8, whose chemistry resembles that of wines rated 5 and 6; penalizing these errors harder cannot help when the features do not contain the information needed to separate them.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Loss function comparison on the validation set (standardized features, mean $\pm$ standard deviation over 5 seeds). Best epoch is the epoch restored by early stopping.}
+  \label{tab:losses}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lccccc}
+    \toprule
+    Loss & MAE & RMSE & $R^2$ & Far-off rate & Best epoch \\
+    \midrule
+    MSE             & \pmval{0.494}{0.005} & \pmval{0.651}{0.004} & \pmval{0.365}{0.008} & \pmval{0.097}{0.005} & \pmval{15.0}{7.6} \\
+    L1              & \textbf{\pmval{0.482}{0.001}} & \pmval{0.656}{0.002} & \pmval{0.357}{0.005} & \pmval{0.100}{0.008} & \pmval{25.4}{14.1} \\
+    Huber           & \pmval{0.495}{0.005} & \pmval{0.652}{0.004} & \pmval{0.364}{0.007} & \pmval{0.099}{0.010} & \pmval{13.0}{9.1} \\
+    Far-off penalty & \pmval{0.494}{0.002} & \pmval{0.652}{0.003} & \pmval{0.363}{0.006} & \pmval{0.096}{0.006} & \pmval{15.0}{7.5} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{loss_comparison.png}
+  \caption{Validation MAE (left) and far-off rate (right) of each loss function over 5 seeds (standardized features).}
+  \label{fig:losscomp}
+\end{figure}
+
+\paragraph{Standardization.} Training on raw features is worse for every loss function (Table~\ref{tab:scaling}): the validation MAE rises from 0.482--0.495 to 0.506--0.527, $R^2$ drops from about 0.36 to about 0.27, and the far-off rate rises from about 0.10 to 0.12--0.13. Training also becomes much slower: the best epoch moves from 13--25 to 170--195 on average, more than ten times later. Figure~\ref{fig:scaling} (left) shows why. With standardized inputs the validation MAE reaches its minimum within about 15 epochs and then slowly rises again as the network starts to overfit, which is exactly where early stopping intervenes. With raw inputs the curve decreases slowly and noisily over hundreds of epochs and still ends higher. This confirms the explanation of Section~\ref{sec:method}: with raw features the weighted sums are dominated by the sulphur dioxide measurements, and features with a small numeric range such as density contribute almost nothing. Standardization is the single most important preprocessing step for the MLP.
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Effect of z-score standardization on the validation set (mean $\pm$ standard deviation over 5 seeds).}
+  \label{tab:scaling}
+  \begin{tabular}{llcccc}
+    \toprule
+    Loss & Features & MAE & $R^2$ & Far-off rate & Best epoch \\
+    \midrule
+    MSE             & standardized & \pmval{0.494}{0.005} & \pmval{0.365}{0.008} & \pmval{0.097}{0.005} & \pmval{15.0}{7.6} \\
+                    & raw          & \pmval{0.524}{0.013} & \pmval{0.272}{0.029} & \pmval{0.121}{0.010} & \pmval{169.6}{75.9} \\
+    L1              & standardized & \pmval{0.482}{0.001} & \pmval{0.357}{0.005} & \pmval{0.100}{0.008} & \pmval{25.4}{14.1} \\
+                    & raw          & \pmval{0.506}{0.008} & \pmval{0.263}{0.017} & \pmval{0.126}{0.009} & \pmval{194.8}{59.1} \\
+    Huber           & standardized & \pmval{0.495}{0.005} & \pmval{0.364}{0.007} & \pmval{0.099}{0.010} & \pmval{13.0}{9.1} \\
+                    & raw          & \pmval{0.527}{0.013} & \pmval{0.265}{0.037} & \pmval{0.126}{0.011} & \pmval{174.4}{37.9} \\
+    Far-off penalty & standardized & \pmval{0.494}{0.002} & \pmval{0.363}{0.006} & \pmval{0.096}{0.006} & \pmval{15.0}{7.5} \\
+                    & raw          & \pmval{0.521}{0.007} & \pmval{0.272}{0.020} & \pmval{0.118}{0.005} & \pmval{192.8}{71.2} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{standardization_effect.png}
+  \caption{Left: validation MAE during training with the MSE loss for standardized and raw features (5 seeds each); curves end where early stopping stopped the run. Right: mean validation MAE of each loss for both feature versions (the vertical axis starts at 0.45).}
+  \label{fig:scaling}
+\end{figure}
+
+\subsection{Experiment 4: final evaluation on the test set}
+The configuration with the lowest mean validation MAE, L1 loss on standardized features (0.482), was selected and compared with the baselines on the test set, which had not been used for any decision (Table~\ref{tab:test}).
+
+\begin{table}[htbp]
+  \centering\small
+  \caption{Test set results (272 wines). The MLP row is the mean $\pm$ standard deviation over its 5 seeds.}
+  \label{tab:test}
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{lcccccccc}
+    \toprule
+    Model & MAE & RMSE & $R^2$ & Exact & Within 1 & Far-off & Good rec. & Good prec. \\
+    \midrule
+    Mean baseline       & 0.699 & 0.831 & 0.000 & 0.393 & 0.938 & 0.184 & 0.000 & 0.000 \\
+    Linear regression   & 0.515 & 0.669 & 0.352 & 0.577 & 0.960 & 0.121 & 0.216 & 0.667 \\
+    Random Forest       & 0.502 & 0.656 & 0.376 & 0.599 & 0.963 & 0.110 & 0.324 & 0.500 \\
+    MLP (L1, standardized) & \textbf{0.491} & \textbf{0.650} & \textbf{0.388} & 0.583 & \textbf{0.965} & 0.111 & 0.308 & 0.563 \\
+     & {\scriptsize $\pm$0.011} & {\scriptsize $\pm$0.009} & {\scriptsize $\pm$0.017} & {\scriptsize $\pm$0.015} & {\scriptsize $\pm$0.002} & {\scriptsize $\pm$0.005} & {\scriptsize $\pm$0.056} & {\scriptsize $\pm$0.070} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The MLP achieves the lowest MAE (0.491), RMSE (0.650) and the highest $R^2$ (0.388) of all models, and averaging the predictions of its five seed models improves this slightly to an MAE of 0.488 and an $R^2$ of 0.397. All learned models are far better than the mean baseline (MAE 0.699). The margin over the Random Forest (0.011 MAE) is, however, about the size of the standard deviation between seeds, so the MLP should be regarded as comparable to or slightly better than the Random Forest rather than clearly superior. This agrees with the observation that tree ensembles are strong competitors on small tabular datasets~\citep{grinsztajn2022}. In practical terms, 96.5\% of the rounded predictions are within one grade of the expert score and 89\% of the continuous predictions are within one point.
+
+Figure~\ref{fig:test} shows where the remaining errors occur. Predictions are pulled towards the middle of the scale: the two test wines rated 3 receive a score of about 5, wines rated 4 are over-predicted, and wines rated 8 are predicted at about 6.3. The error distribution is centred on zero and most errors are within $\pm 1$ point. This regression towards the mean also explains the low good-wine recall (0.308): a model trained to minimize the average error rarely commits to scores above 6.5. As an illustration, the first wine of the dataset (rated 5) is predicted at 4.98, and an invented wine with more alcohol and sulphates and less volatile acidity at 6.87, consistent with the correlations in Figure~\ref{fig:quality}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{test_predictions.png}
+  \caption{Test set predictions of the selected MLP (average of its 5 seed models). Left: predicted score for each true quality grade (red: perfect prediction; $n$ = number of test wines). Right: distribution of prediction errors.}
+  \label{fig:test}
+\end{figure}
+
+% =====================================================================================================
+\section{Conclusion}
+
+This project predicted the quality of red wine from its physicochemical properties with an MLP regressor. The main findings are:
+\begin{itemize}
+  \item The recall of 0.97 reported by the starting tutorial is an artifact of data leakage: SMOTE applied before the train/test split made 86\% of the ``good'' test wines synthetic copies of training data. Applied correctly, the same approach reaches a recall of 0.57 at a precision of 0.49 on real, unseen wines.
+  \item As a regressor, the MLP (L1 loss, standardized features) reaches a test MAE of \pmval{0.491}{0.011} and an $R^2$ of 0.388, slightly better than a Random Forest (0.502) and linear regression (0.515).
+  \item Z-score standardization is the most important design choice: without it, every loss function gives clearly worse results and training needs more than ten times as many epochs.
+  \item The choice of loss function matters much less. L1 gives the best MAE because it optimizes that metric directly; Huber with $\delta=1$ is equivalent to MSE on this data because most errors are below one point; and a loss that penalizes far-off predictions more heavily does not reduce them, because those errors stem from wines whose chemistry does not reveal their grade.
+  \item Tracking all 40 runs in MLflow made the comparison transparent and allowed the result tables to be rebuilt from the tracking database.
+\end{itemize}
+
+\paragraph{Difficulties.} The main difficulty was methodological rather than technical: recognizing that the tutorial's excellent result came from its evaluation protocol, and quantifying this by counting the synthetic wines in its test set. A second was the hidden duplication in the data, which also leaks information if ignored. A third was the interpretation of the project's suggestion of the Huber loss as a loss that ``heavily penalizes'' far-off predictions, which we resolved by implementing both readings.
+
+\paragraph{Limitations.} The labels are subjective tasting scores, and the eleven measurements explain only about 40\% of their variance ($R^2\approx0.39$); the rest cannot be recovered from chemistry. Extreme grades are rare (only 2 test wines are rated 3 and 4 are rated 8), so the results for them rest on very few examples and the model systematically pulls them towards the middle of the scale. All results come from a single stratified split, the MLP architecture and optimizer settings were fixed rather than tuned, and only red wine was studied.
+
+\paragraph{Future work.} Natural next steps are: repeated or nested cross-validation instead of a single split; automated hyperparameter search for the MLP (layer sizes, dropout, learning rate); losses or sample weights that account for the imbalance of the extreme grades, or an ordinal-regression formulation of the grades; the larger white wine dataset from the same study~\citep{cortez2009}, to test whether the conclusions generalize; and model-explanation methods to relate individual predictions to the chemical measurements.
+
+% =====================================================================================================
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+
+\end{document}
