@@ -394,11 +394,7 @@ This project predicted the quality of red wine from its physicochemical properti
   \item Tracking all 40 runs in MLflow made the comparison transparent and allowed the result tables to be rebuilt from the tracking database.
 \end{itemize}
 
-\paragraph{Difficulties.} The main difficulty was methodological rather than technical: recognizing that the tutorial's excellent result came from its evaluation protocol, and quantifying this by counting the synthetic wines in its test set. A second was the hidden duplication in the data, which also leaks information if ignored. A third was the interpretation of the project's suggestion of the Huber loss as a loss that ``heavily penalizes'' far-off predictions, which we resolved by implementing both readings.
-
 \paragraph{Limitations.} The labels are subjective tasting scores, and the eleven measurements explain only about 40\% of their variance ($R^2\approx0.39$); the rest cannot be recovered from chemistry. Extreme grades are rare (only 2 test wines are rated 3 and 4 are rated 8), so the results for them rest on very few examples and the model systematically pulls them towards the middle of the scale. All results come from a single stratified split, the MLP architecture and optimizer settings were fixed rather than tuned, and only red wine was studied.
-
-\paragraph{Future work.} Natural next steps are: repeated or nested cross-validation instead of a single split; automated hyperparameter search for the MLP (layer sizes, dropout, learning rate); losses or sample weights that account for the imbalance of the extreme grades, or an ordinal-regression formulation of the grades; the larger white wine dataset from the same study~\citep{cortez2009}, to test whether the conclusions generalize; and model-explanation methods to relate individual predictions to the chemical measurements.
 
 % =====================================================================================================
 \bibliographystyle{unsrtnat}
