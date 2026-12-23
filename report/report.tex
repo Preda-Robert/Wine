@@ -26,10 +26,6 @@ Regression, Custom Loss Functions, Experiment Tracking and Feature Standardizati
 \begin{document}
 \maketitle
 
-\begin{abstract}
-We predict the sensory quality of Portuguese ``Vinho Verde'' red wines from eleven physicochemical measurements with a multi-layer perceptron (MLP) that outputs a continuous quality score. The starting point is a public tutorial that frames the task as binary classification (good vs.\ bad wine) and reports a recall of 0.97 with a Random Forest. Reproducing it, we show that this figure is caused by data leakage: oversampling with SMOTE before the train/test split makes 86\% of the ``good'' test wines synthetic. With a leak-free protocol the same model reaches a recall of 0.57. For the regression task, an MLP trained with the L1 loss on standardized features reaches a test mean absolute error (MAE) of \pmval{0.491}{0.011} quality points over five seeds, slightly better than a Random Forest (0.502) and linear regression (0.515). We compare four loss functions, including a hand-written Huber loss and a custom loss that penalizes errors above one point more heavily, track all 40 training runs with MLflow, and show that z-score standardization is the single most important preprocessing step, improving MAE from about 0.52 to 0.49 and cutting the number of training epochs by more than an order of magnitude.
-\end{abstract}
-
 % =====================================================================================================
 \section{Introduction}
 
